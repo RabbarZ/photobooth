@@ -653,8 +653,14 @@ def main() -> int:
                     print(f"Cannot show {latest.name}: {err}", file=sys.stderr)
                 else:
                     shown = latest
-                    overlay = None  # the new photo supersedes any countdown
-                    draw(screen, surface, badge=badge)
+                    # The new photo supersedes a countdown or the capture
+                    # message, but not a warning: that stays until the booth
+                    # sends CLEAR. Otherwise the very first poll, which loads
+                    # the last photo at start-up, wipes the no-camera warning
+                    # the booth has just put up.
+                    if overlay is None or overlay[0] != "warning":
+                        overlay = None
+                        draw(screen, surface, badge=badge)
 
             # A rotation rewrites the QR while nothing else is happening, and
             # an idle booth may go far longer than a rotation interval without

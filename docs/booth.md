@@ -101,8 +101,8 @@ moved between firmware 2.x and 3.x, so look for the cluster, not a page.)
 ## Power
 
 All the Pi's USB ports share one modest current budget. Do **not** rely on the
-Pi to power the A7 III. Run the camera on its own battery or a dummy-battery
-mains adapter, and put a **powered USB hub** between the Pi and the camera.
+Pi to power the A7 III. Run the camera on a dummy-battery mains adapter (DC
+coupler), and put a **powered USB hub** between the Pi and the camera.
 Brownouts show up as `-7 I/O error` mid-transfer, which looks like a software
 bug.
 
@@ -126,9 +126,9 @@ Photos land in `gallery.photo_dir` (`photos/` at the repo root), named
 `YYYYMMDD-HHMMSS-mmm.JPG`. A RAW+JPEG shot saves both files under the same
 timestamp; a name that already exists gets `-1`, `-2`, ... appended.
 
-If no camera answers at start-up the booth starts anyway.
-It retries on every keep-alive interval and on the next press, and tells the
-guest on screen that no camera was found.
+If no camera answers at start-up the booth starts anyway, says so on screen,
+and connects as soon as the camera appears. See [When the camera is
+missing](#when-the-camera-is-missing).
 
 ### Countdown
 
@@ -214,7 +214,13 @@ set to MF overrides it regardless.
 
 Because the A7 III cannot be told never to sleep (30 minutes is the maximum),
 `booth.py` pings the camera every 120 seconds while idle — a cheap PTP config
-read that should reset its idle timer. Tune with `booth.keepalive_seconds`.
+read (one `GetAllDevicePropData`) that resets its idle timer. Tune with
+`booth.keepalive_seconds`.
+
+That read cannot tell whether the camera is still there: libgphoto2's Sony
+driver keeps reporting success for minutes after the camera has been switched
+off. So the ping first checks the session's USB device node
+(`/dev/bus/usb/BBB/DDD`), which disappears as soon as the camera does.
 
 If a shot or a ping fails, the booth reconnects and carries on, since the usual
 cause is a dropped session rather than a missing camera. It never gives up and
@@ -222,17 +228,39 @@ exits: the booth is unattended and the cure is at the camera, so the next press
 simply works once someone has dealt with it. After `MAX_CONSECUTIVE_FAILURES`
 (3) failures in a row it says in the log what to check, and keeps listening.
 
-### When a shot fails
+### When the camera is missing
 
-The guest is told on the screen, in German, because they read the screen and
-not the log:
+Every 2 seconds while idle (`PRESENCE_POLL_S`), and again right before each
+countdown, the booth checks that the camera is on USB. Neither check talks to
+the camera. The screen says, in German, because the guests and whoever runs the
+booth read the screen and not the log:
+
+| Camera | Seen as | Screen (`config.yaml` `screen`) | Until |
+| --- | --- | --- | --- |
+| off, no power, wrong USB mode | not on USB | `no_camera_message` | the camera is back |
+| on, but not answering | on USB, every connect times out | `unresponsive_message` | the camera is back |
+| a dialog on the camera (e.g. the third-party battery / DC coupler warning after power-on) | the shutter does not fire | `not_ready_message` | 5 s, or until the shot fails |
+
+A press with no camera skips the countdown and goes straight to the message.
+The booth reconnects by itself when the camera comes back, so the next press
+just works.
+
+An unresponsive camera has been seen right after the booth was stopped and
+started again: it showed normal live view, sat on USB, and timed out every
+`OpenSession` (24 s per connect attempt: three 8 s timeouts). A USB reset did
+not help; switching the camera off and on did. Because each attempt blocks for
+24 s, a stuck camera is retried only when it comes back under a new USB address
+(it was power-cycled), on a press, or once per keep-alive interval.
+
+### When a shot fails
 
 - A shot that has not landed after 12 seconds (`CAPTURE_SLOW_S`) puts up a red
   warning asking someone to confirm the dialog on the camera. libgphoto2 can
   take most of a minute to report a blocked shutter, and the screen should not
   promise a photo for that long. If the photo arrives after all, the warning
   is dropped.
-- A press with no camera connected shows "no camera found" for 5 seconds.
+- A shot that fails because the camera left USB during the countdown shows
+  `no_camera_message` instead: there is no dialog to confirm.
 
 The capture itself runs on a worker thread that is always joined, never
 abandoned: tearing the session down under an in-flight capture wedges the
@@ -497,7 +525,7 @@ its own thread, which cannot be handed to `select()`, so `Trigger` uses the
 | Event | Meaning |
 | --- | --- |
 | `TRIGGER` | button pressed, or Enter |
-| `TIMEOUT` | deadline reached — the loop sends a keep-alive |
+| `TIMEOUT` | deadline reached — the loop checks the camera is still there, and sends a keep-alive when one is due |
 | `QUIT` | keyboard input ended *and* no button is configured |
 
 After each shot the loop calls `Trigger.drain()` to discard presses that piled
@@ -524,6 +552,6 @@ a second booth process will report `GPIO busy` and run keyboard-only.
 | --- | --- |
 | `No camera detected` | Camera off/asleep, USB Connection not `PC Remote`, or charge-only cable |
 | `Could not claim the USB device` (-53) | A gvfs monitor grabbed it — see masking above, or another `gphoto2` process is still running |
-| `I/O error` (-7) mid-download | Power. Use a powered hub and camera battery |
+| `I/O error` (-7) mid-download | Power. Use a powered hub and the DC coupler |
 | First shot works, later ones fail | Camera power-save timed out — set Power Save Start Time to 30 Min/Off |
 | Capture succeeds, no file arrives | `Still Img. Save Dest.` is set to `Camera Only` |

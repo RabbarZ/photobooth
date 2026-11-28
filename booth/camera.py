@@ -28,6 +28,30 @@ class CameraError(RuntimeError):
     """A camera problem with an explanation the operator can act on."""
 
 
+def _device_node(port_path: str) -> Path | None:
+    """/dev/bus/usb/BBB/DDD for a libgphoto2 port path like 'usb:001,015'."""
+    if not port_path.startswith("usb:"):
+        return None
+    bus, _, dev = port_path[4:].partition(",")
+    if not (bus.isdigit() and dev.isdigit()):
+        return None
+    return Path(f"/dev/bus/usb/{int(bus):03d}/{int(dev):03d}")
+
+
+def detect_camera() -> str | None:
+    """Port path of a supported camera on USB, or None. Does not connect.
+
+    Cheap (~40 ms) and harmless to call while idle. A camera that is switched
+    off, or has lost power, drops off the bus and is not listed.
+    """
+    try:
+        found = list(gp.Camera.autodetect())
+    except gp.GPhoto2Error as err:
+        log.warning("USB camera scan failed: %s", err)
+        return None
+    return found[0][1] if found else None
+
+
 def _explain(err: gp.GPhoto2Error) -> str:
     """Turn a libgphoto2 error code into an actionable message."""
     hints = {
@@ -59,6 +83,9 @@ class Camera:
         self.delete_after_download = delete_after_download
         self.image_quality = image_quality
         self._camera: gp.Camera | None = None
+        # The session's USB device node. Switching the camera off removes it,
+        # and switching it back on brings it back under a new number.
+        self._device: Path | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -76,6 +103,10 @@ class Camera:
         except gp.GPhoto2Error as err:
             raise CameraError(_explain(err)) from err
         self._camera = camera
+        try:
+            self._device = _device_node(camera.get_port_info().get_path())
+        except gp.GPhoto2Error:
+            self._device = None
         log.info("Connected to %s", self.model())
         if self.image_quality:
             self._enforce_image_quality(self.image_quality)
@@ -108,8 +139,13 @@ class Camera:
 
     def disconnect(self) -> None:
         if self._camera is not None:
-            self._camera.exit()
+            try:
+                self._camera.exit()
+            except gp.GPhoto2Error as err:
+                # The usual reason: the camera is already gone.
+                log.info("Closing the session: %s", err)
             self._camera = None
+            self._device = None
             log.info("Disconnected")
 
     def model(self) -> str:
@@ -125,13 +161,36 @@ class Camera:
             raise CameraError("Not connected -- call connect() first.")
         return self._camera
 
+    def attached(self) -> bool:
+        """True while the session's camera is still on USB. No camera I/O.
+
+        Needed because nothing else notices a camera being switched off:
+        libgphoto2's Sony driver keeps answering get_config() with success
+        long after the camera left the bus (measured: still "ok" 2 minutes
+        later), and only capture() fails, after the countdown.
+        """
+        if self._camera is None:
+            return False
+        if self._device is None:
+            return True  # not a USB port we can check; assume it is there
+        return self._device.exists()
+
+    def detect(self) -> str | None:
+        """A camera on USB to connect to, or None. See detect_camera()."""
+        return detect_camera()
+
     def ping(self) -> bool:
         """Poke the camera to reset its idle timer. True if it answered.
 
         The A7 III caps Power Save Start Time at 30 minutes and offers no
         way to disable it, so an idle booth would eventually drop the USB
-        session. Reading config is the cheapest PTP round-trip available.
+        session. Reading config is the cheapest PTP round-trip available
+        (one GetAllDevicePropData). It reports success for a camera that has
+        been switched off, hence the attached() check first.
         """
+        if not self.attached():
+            log.warning("Keep-alive: the camera is no longer on USB")
+            return False
         try:
             self._require().get_config()
             return True
@@ -292,6 +351,12 @@ class MockCamera:
 
     def model(self) -> str:
         return "mock camera"
+
+    def attached(self) -> bool:
+        return self._connected
+
+    def detect(self) -> str | None:
+        return "mock" if self._sources() else None
 
     def ping(self) -> bool:
         return self._connected

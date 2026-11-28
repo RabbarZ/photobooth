@@ -44,8 +44,15 @@ screen:
   capture_message: "Bitte lache!"
   # The camera answers but will not fire: usually a dialog on its own screen.
   not_ready_message: "Kamera nicht bereit - bitte Hinweis an der Kamera bestätigen"
-  # No camera at all: switched off or not in PC Remote mode.
+  # No camera at all: switched off, no power, or not in PC Remote mode.
+  # Stays up until the camera is back.
   no_camera_message: "Keine Kamera gefunden - bitte Kamera einschalten"
+  # On USB but not answering. Only switching it off and on again fixes that.
+  # Stays up until the camera is back.
+  unresponsive_message: "Kamera reagiert nicht - bitte Kamera aus- und wieder einschalten"
+  # While a press waits for the camera to connect (about a second). Empty for
+  # none.
+  connecting_message: "Verbinde mit der Kamera..."
   # Before the first photo of the evening.
   waiting_message: "Warte auf das erste Foto..."
 

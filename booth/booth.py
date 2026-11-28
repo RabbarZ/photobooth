@@ -43,6 +43,12 @@ CAPTURE_SLOW_S = 12.0
 # itself needs looking at. The booth keeps running either way.
 MAX_CONSECUTIVE_FAILURES = 3
 
+# While idle, how often to look whether the camera is still on USB (or has
+# come back). A device-node check or a USB scan: no camera I/O, so it is
+# cheap enough to run often, and a camera switched off shows up on screen
+# within this long rather than at the next press.
+PRESENCE_POLL_S = 2.0
+
 
 @dataclass(frozen=True)
 class Messages:
@@ -57,14 +63,21 @@ class Messages:
     capture: str
     # The camera answers but will not fire: a dialog is waiting on its screen.
     not_ready: str
-    # No camera at all: switched off or out of PC Remote mode.
+    # No camera at all: switched off, no power, or out of PC Remote mode.
     no_camera: str
+    # On USB but not answering. Only a power cycle has been seen to fix it.
+    unresponsive: str
+    # While a press waits for the camera to connect. Empty for none.
+    connecting: str
 
     @classmethod
     def from_config(cls, screen: dict) -> "Messages":
         return cls(capture=screen.get("capture_message") or "",
                    not_ready=screen["not_ready_message"],
-                   no_camera=screen["no_camera_message"])
+                   no_camera=screen["no_camera_message"],
+                   unresponsive=screen.get("unresponsive_message")
+                   or screen["no_camera_message"],
+                   connecting=screen.get("connecting_message") or "")
 
 
 def print_tick(remaining: int) -> None:
@@ -90,19 +103,12 @@ def countdown(seconds: float, tick=print_tick) -> None:
         time.sleep(max(0.0, (deadline - (remaining - 1)) - time.monotonic()))
 
 
-def report_not_ready(reason: str, notify, message: str) -> None:
-    """Say on the screen that no photo was taken, with the detail in the log."""
-    print(f"  !! {reason}", file=sys.stderr)
-    notify(f"WARNING {message}")
-    time.sleep(NOT_READY_MESSAGE_S)
-    notify("CLEAR")
-
-
 def shoot(camera: Camera, countdown_s: float, notify, messages: Messages) -> bool:
     """Count down, then take one photo. False if the camera needs reconnecting.
 
     `notify` mirrors the console countdown onto the screen, if a viewer is
-    attached.
+    attached. On failure the not-ready warning may be left up: the caller
+    decides what the screen shows next.
     """
     def tick(remaining: int) -> None:
         print_tick(remaining)
@@ -159,10 +165,16 @@ def shoot(camera: Camera, countdown_s: float, notify, messages: Messages) -> boo
 
     if failure:
         print(f"  !! {failure[0]}", file=sys.stderr)
+        if not camera.attached():
+            # Switched off (or lost power) during the countdown. The
+            # caller puts up the no-camera message, which stays until the
+            # camera is back -- "confirm the dialog" would send the operator
+            # looking for a dialog that does not exist.
+            print("  !! The camera is no longer on USB.", file=sys.stderr)
+            return False
         if not warned:
             notify(f"WARNING {messages.not_ready}")
             time.sleep(NOT_READY_MESSAGE_S)
-        notify("CLEAR")
         return False
 
     for path in saved:
@@ -257,20 +269,122 @@ def stop_viewer(viewer: subprocess.Popen, notify) -> None:
         print("Viewer would not exit.", file=sys.stderr)
 
 
-def reconnect(camera: Camera) -> bool:
-    """Rebuild a dead session. False means the camera would not come back.
+class CameraLink:
+    """Keeps a session to the camera, and the screen honest about it.
 
-    Failing is not fatal -- the booth stays up and simply tries again on the
-    next press, by which time the camera may have been sorted out.
+    Three ways a camera goes missing, each with its own message:
+      - off (switched off, no power): gone from USB. Seen at once by
+        Camera.attached() and Camera.detect(), with no camera I/O.
+      - stuck: on USB, but every connect times out. Measured: 24 s per
+        attempt (three 8 s PTP timeouts), and a USB reset did not help; only
+        a power cycle did. So a stuck camera is retried only when it reappears
+        under a new USB address (it was power-cycled), on a press, or once
+        per keep-alive interval -- never every poll.
+      - a dialog on the camera: connected, but the shutter will not fire.
+        Only a capture can tell, so that one is shoot()'s.
+
+    While the camera is off or stuck, its warning stays on screen until it
+    is back, so whoever runs the booth sees it without having to press.
     """
-    print("Reconnecting...", file=sys.stderr)
-    camera.disconnect()
-    try:
-        camera.connect()
+
+    def __init__(self, camera: Camera, notify, messages: Messages,
+                 keepalive_s: float) -> None:
+        self.camera = camera
+        self.notify = notify
+        self.messages = messages
+        self.keepalive_s = keepalive_s
+        self.connected = False
+        self.status: str | None = None   # the standing warning, if any
+        self._failed_port: str | None = None
+        self._retry_at = 0.0
+        self._ping_at = 0.0
+
+    # -- screen ------------------------------------------------------------
+
+    def _set_status(self, text: str | None, *, force: bool = False) -> None:
+        if text == self.status and not force:
+            return
+        self.status = text
+        self.notify(f"WARNING {text}" if text else "CLEAR")
+
+    def restore_screen(self) -> None:
+        """After a shot: the standing warning, or back to the last photo."""
+        self._set_status(self.status, force=True)
+
+    # -- session -----------------------------------------------------------
+
+    def _connect(self, port: str) -> bool:
+        self.camera.disconnect()
+        try:
+            self.camera.connect()
+        except CameraError as err:
+            print(err, file=sys.stderr)
+            self._failed_port = port
+            self._retry_at = time.monotonic() + self.keepalive_s
+            return False
+        self.connected = True
+        self._failed_port = None
+        self._ping_at = time.monotonic() + self.keepalive_s
         return True
-    except CameraError as err:
-        print(err, file=sys.stderr)
+
+    def _lost(self, why: str) -> None:
+        print(why, file=sys.stderr)
+        self.camera.disconnect()
+        self.connected = False
+
+    def ensure(self, *, pressed: bool = False) -> bool:
+        """Get a session if at all possible. True if there is one.
+
+        Updates the standing warning to match. `pressed`: a guest is waiting,
+        so a stuck camera is retried now rather than on its schedule.
+        """
+        if self.connected and not self.camera.attached():
+            self._lost("The camera has left USB (switched off or no power).")
+        if self.connected:
+            return True
+
+        port = self.camera.detect()
+        if port is None:
+            self._failed_port = None
+            # Re-sent on a press, so the press visibly does something.
+            self._set_status(self.messages.no_camera, force=pressed)
+            return False
+
+        due = (pressed or port != self._failed_port
+               or time.monotonic() >= self._retry_at)
+        if not due:
+            return False
+        if pressed and self.messages.connecting:
+            self.notify(f"MESSAGE {self.messages.connecting}")
+        print(f"Connecting to the camera on {port}...", file=sys.stderr)
+        if self._connect(port):
+            # On a press the countdown is about to replace the screen anyway.
+            if pressed:
+                self.status = None
+            else:
+                self._set_status(None)
+            return True
+        self._set_status(self.messages.unresponsive, force=pressed)
         return False
+
+    def idle(self) -> None:
+        """Between presses: notice a camera going or coming, keep it awake."""
+        if not self.ensure():
+            return
+        if time.monotonic() < self._ping_at:
+            return
+        self._ping_at = time.monotonic() + self.keepalive_s
+        if not self.camera.ping():
+            self.after_failure()
+
+    def after_failure(self) -> None:
+        """A shot or keep-alive failed: rebuild the session for the next press.
+
+        Usually the session died (camera slept, cable knocked, a dialog left
+        the shutter unresponsive), or the camera is gone altogether.
+        """
+        self._lost("Reconnecting...")
+        self.ensure()
 
 
 def run(config: dict, *, mock_camera: bool = False,
@@ -295,20 +409,16 @@ def run(config: dict, *, mock_camera: bool = False,
         camera = Camera(output_dir=photo_dir,
                         delete_after_download=delete_after_download,
                         image_quality=settings.get("image_quality"))
-    try:
-        camera.connect()
-        connected = True
-    except CameraError as err:
-        # Not fatal. A camera that is asleep, switched off, or in the wrong USB
-        # mode is fixed at the camera, and the booth exiting would take the
-        # screen and the guest Wi-Fi down with it -- so it starts anyway, says
-        # so on screen, and picks the camera up on the first press after
-        # someone sorts it out.
-        print(err, file=sys.stderr)
-        connected = False
 
     viewer = start_viewer(photo_dir, show_qr) if display else None
     notify = viewer_notifier(viewer)
+
+    # A missing camera is not fatal. One that is asleep, switched off, or in
+    # the wrong USB mode is fixed at the camera, and the booth exiting would
+    # take the screen and the guest Wi-Fi down with it -- so it starts anyway,
+    # says so on screen, and picks the camera up as soon as it appears.
+    link = CameraLink(camera, notify, messages, keepalive_s)
+    link.ensure()
 
     try:
         with Trigger(pin=gpio_pin,
@@ -322,51 +432,35 @@ def run(config: dict, *, mock_camera: bool = False,
 
             failures = 0
             while True:
-                # One wait covers button, keyboard, and the keep-alive deadline.
-                event = trigger.wait(keepalive_s)
+                event = trigger.wait(PRESENCE_POLL_S)
                 if event is Event.QUIT:
                     return 0
+                if event is not Event.TRIGGER:
+                    link.idle()
+                    continue
 
-                if event is Event.TRIGGER:
-                    # With no session there is nothing to shoot through, so
-                    # try to get one first -- this is the press right after
-                    # someone woke the camera or fixed its USB mode.
-                    if not connected:
-                        connected = reconnect(camera)
-                    if connected:
-                        succeeded = shoot(camera, countdown_s, notify, messages)
+                # Checked before the countdown: counting down for a camera
+                # that is off only to then fail helps nobody.
+                if link.ensure(pressed=True):
+                    if shoot(camera, countdown_s, notify, messages):
+                        failures = 0
                     else:
-                        report_not_ready("No camera to shoot with.", notify,
-                                         messages.no_camera)
-                        succeeded = False
-                    trigger.drain()  # drop triggers mashed during the countdown
-                elif connected:
-                    succeeded = camera.ping()
+                        # Never give up and exit, however long it stays
+                        # broken: the booth is unattended and the cure is at
+                        # the camera. Once that is dealt with, the next press
+                        # just works.
+                        failures += 1
+                        if failures >= MAX_CONSECUTIVE_FAILURES:
+                            print(f"Camera has failed {failures} times in a "
+                                  f"row. Still listening -- check the camera "
+                                  f"is on, set to PC Remote, and has no "
+                                  f"dialog waiting on its screen.",
+                                  file=sys.stderr)
+                        link.after_failure()
+                        link.restore_screen()
                 else:
-                    # Idle with no camera: keep trying quietly in the
-                    # background so it is already up by the time anyone presses.
-                    connected = reconnect(camera)
-                    continue
-
-                if succeeded:
-                    failures = 0
-                    continue
-
-                # A failure usually means the session died (camera slept, cable
-                # knocked, a dialog left the shutter unresponsive). Rebuild the
-                # session so the next press has a clean one to work with.
-                #
-                # Never give up and exit, however long it stays broken: the
-                # booth is unattended and the cure is at the camera, so quitting
-                # would only mean nobody notices until the event is over. Once
-                # the camera is dealt with, the next press just works.
-                failures += 1
-                if failures >= MAX_CONSECUTIVE_FAILURES:
-                    print(f"Camera has failed {failures} times in a row. Still "
-                          f"listening -- check the camera is on, set to PC "
-                          f"Remote, and has no dialog waiting on its screen.",
-                          file=sys.stderr)
-                connected = reconnect(camera)
+                    print("  !! No camera to shoot with.", file=sys.stderr)
+                trigger.drain()  # drop triggers mashed during the countdown
     except KeyboardInterrupt:
         print()
         return 0
